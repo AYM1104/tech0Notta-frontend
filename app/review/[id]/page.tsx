@@ -2,9 +2,9 @@
 
 import React, { useState, useRef, useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { Sparkles, X, Plus, Edit2, CloudUpload, ArrowLeft, Send, Bot, User, RefreshCw, AlertCircle, FileText } from 'lucide-react';
+import { Sparkles, X, Plus, Edit2, CloudUpload, ArrowLeft, Send, Bot, User, RefreshCw, AlertCircle, FileText, CheckCircle2 } from 'lucide-react';
 
-const API_BASE_URL = 'http://127.0.0.1:8000';
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
 
 interface JobDetail {
     job_id: string;
@@ -42,11 +42,10 @@ export default function ReviewSyncPage() {
     const [syncing, setSyncing] = useState(false);
     const [summarizing, setSummarizing] = useState(false);
     const [activeTab, setActiveTab] = useState<'transcription' | 'summary'>('summary');
-    const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
-        { id: '1', role: 'assistant', content: '議事録ドラフトを確認しました。修正や追加のご要望があればお知らせください。' }
-    ]);
+    const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
     const [chatInput, setChatInput] = useState('');
     const [isTyping, setIsTyping] = useState(false);
+    const [sessionId, setSessionId] = useState<string | null>(null);
     const chatEndRef = useRef<HTMLDivElement>(null);
 
     // ジョブデータの取得
@@ -72,6 +71,35 @@ export default function ReviewSyncPage() {
         if (jobId) {
             fetchJob();
         }
+    }, [jobId]);
+
+    // チャットセッションの作成
+    useEffect(() => {
+        const createChatSession = async () => {
+            if (!jobId) return;
+
+            try {
+                const response = await fetch(`${API_BASE_URL}/api/chat/sessions`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ job_id: jobId }),
+                });
+
+                if (response.ok) {
+                    const data = await response.json();
+                    setSessionId(data.session_id);
+                    
+                    // 初期メッセージを追加
+                    setChatMessages([
+                        { id: '1', role: 'assistant', content: '議事録ドラフトを確認しました。修正や追加のご要望があればお知らせください。' }
+                    ]);
+                }
+            } catch (e) {
+                console.error('Failed to create chat session:', e);
+            }
+        };
+
+        createChatSession();
     }, [jobId]);
 
     // 新しいメッセージが追加されたら自動スクロール
@@ -118,8 +146,8 @@ export default function ReviewSyncPage() {
     /**
      * チャットメッセージを送信する関数
      */
-    const sendMessage = () => {
-        if (!chatInput.trim() || isTyping) return;
+    const sendMessage = async () => {
+        if (!chatInput.trim() || isTyping || !sessionId) return;
 
         const userMessage: ChatMessage = {
             id: Date.now().toString(),
@@ -131,16 +159,40 @@ export default function ReviewSyncPage() {
         setChatInput('');
         setIsTyping(true);
 
-        // モック: AIの応答をシミュレート
-        setTimeout(() => {
-            const aiResponse: ChatMessage = {
-                id: (Date.now() + 1).toString(),
-                role: 'assistant',
-                content: 'ご要望を承りました。議事録を修正いたします。上記のサマリーを更新しましたのでご確認ください。'
-            };
-            setChatMessages(prev => [...prev, aiResponse]);
+        try {
+            const response = await fetch(
+                `${API_BASE_URL}/api/chat/sessions/${sessionId}/messages`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: userMessage.content }),
+                }
+            );
+
+            if (response.ok) {
+                const data = await response.json();
+
+                const aiResponse: ChatMessage = {
+                    id: data.message_id,
+                    role: 'assistant',
+                    content: data.content
+                };
+
+                setChatMessages(prev => [...prev, aiResponse]);
+
+                // 要約エリアを更新（AIの返答が議事録形式の場合）
+                if (data.content.includes('##')) {
+                    setSummary(data.content);
+                }
+            } else {
+                throw new Error('メッセージの送信に失敗しました');
+            }
+        } catch (e) {
+            console.error('Failed to send message:', e);
+            alert('メッセージの送信に失敗しました。もう一度お試しください。');
+        } finally {
             setIsTyping(false);
-        }, 1500);
+        }
     };
 
     /**
@@ -148,6 +200,46 @@ export default function ReviewSyncPage() {
      */
     const removeTag = (tagToRemove: string) => {
         setTags(tags.filter(tag => tag !== tagToRemove));
+    };
+
+    /**
+     * 承認ボタンクリック時の処理
+     */
+    const handleApprove = async () => {
+        if (!job) return;
+
+        const approvedBy = prompt('承認者名を入力してください:');
+        if (!approvedBy || !approvedBy.trim()) {
+            return;
+        }
+
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/approve`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    job_id: jobId,
+                    approved_by: approvedBy.trim(),
+                    comment: ''
+                }),
+            });
+
+            if (!response.ok) {
+                const errorData = await response.json();
+                throw new Error(errorData.detail || '承認に失敗しました');
+            }
+
+            const data = await response.json();
+            
+            if (data.slack_posted) {
+                alert('承認が完了し、Slackに通知しました！');
+            } else {
+                alert('承認は完了しましたが、Slack通知に失敗しました。');
+            }
+        } catch (e) {
+            console.error('Approval failed:', e);
+            alert(`承認エラー: ${e instanceof Error ? e.message : '不明なエラーが発生しました'}`);
+        }
     };
 
     /**
@@ -432,6 +524,16 @@ export default function ReviewSyncPage() {
                                     </button>
                                 </div>
 
+                                {/* 承認ボタン */}
+                                <button
+                                    onClick={handleApprove}
+                                    className="w-full py-3.5 sm:py-4 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 transition-all hover:-translate-y-0.5 mb-3"
+                                >
+                                    <CheckCircle2 size={20} />
+                                    承認してSlack通知
+                                </button>
+
+                                {/* Notion同期ボタン */}
                                 <button
                                     onClick={handleSync}
                                     disabled={syncing}
@@ -445,7 +547,7 @@ export default function ReviewSyncPage() {
                                     ) : (
                                         <>
                                             <CloudUpload size={20} />
-                                            承認してNotionに同期
+                                            Notionに同期
                                         </>
                                     )}
                                 </button>
